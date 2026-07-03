@@ -1,0 +1,228 @@
+\documentclass[11pt]{article}
+
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+\setlist{nosep,leftmargin=1.4em}
+
+\title{Operating Systems Laboratory Project\\Project 2026-5: Restaurant}
+\author{Yifeng Li \and Lorenzo Meduri \and Alessio Zanon}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{What the program does}
+
+We simulate a restaurant with threads. There is one main thread, a few cooks, a
+few waiters, and one customer per visitor. They share a menu, a set of kitchen
+resources, a single sink, and one integer score. Everything is read once at
+startup from environment variables and two CSV files.
+
+The main thread sets everything up and then drives the flow. It loads the
+config, loads the resources and then the menu (that order matters, because a
+dish lists resources by name and we need the resource table to resolve them),
+and starts the cook and waiter threads. After that it creates customers one at a
+time, with a random gap of one to ten simulated minutes between arrivals, until
+it has created \texttt{TOTAL\_CUSTOMERS} of them. A counting semaphore called
+\texttt{capacity}, initialised to \texttt{MAX\_CUSTOMERS}, keeps the number of
+customers inside the restaurant under the seating limit: the main thread calls
+\texttt{sem\_wait} before making a customer and each customer calls
+\texttt{sem\_post} when it leaves. Once every customer has been created, the main
+thread waits for them all to finish, tells the cooks and waiters to stop, joins
+them, and prints the final score.
+
+One extra thread, the monitor, runs the whole time. Every couple of seconds it
+prints a short line with the current score, how many customers are in the
+restaurant, and what fraction of the total has arrived. The same thread also
+handles the on-demand status dump (Section~\ref{sec:conc}).
+
+\section{Kitchen resources, the sink, and avoiding deadlock}
+
+Each resource has a total count that is split across four states: free and
+clean, free but dirty, in use, and being cleaned. A dish asks for resources with
+optional quantities, for example \texttt{burner:2}. One mutex protects the whole
+pool.
+
+A cook grabs everything at once or nothing at all. Before taking anything, it
+checks that every resource it needs has enough units free, clean or dirty. Only
+if all the checks pass does it actually take them; otherwise it leaves the pool
+untouched and reports that the resources are not available. That is what keeps us
+safe from deadlock: a cook never waits while already holding a resource, so the
+``hold and wait'' condition never arises. The check-and-take section is short and
+does no waiting, so the pool mutex is never held while a cook is cooking.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}llp{7.4cm}@{}}
+\toprule
+State & Meaning & What moves it \\
+\midrule
+clean, free   & idle and clean & taken on acquire (we prefer these) \\
+dirty, free   & idle but used  & taken on acquire (with a penalty); or sent to the sink \\
+in use        & cooking        & becomes dirty and free when the dish is done \\
+being cleaned & at the sink    & becomes clean and free when cleaning finishes \\
+\bottomrule
+\end{tabular}
+\caption{The four states of a resource unit.}
+\end{table}
+
+When a cook finishes a dish it puts the resources back as dirty. A later cook is
+allowed to take a dirty unit and start straight away, but the restaurant pays for
+the shortcut. The penalty grows with how many times in a row that resource has
+been reused without a wash:
+\[
+\text{penalty} = \left\lceil 2^{\,s}\cdot\log_2\!\big(1 + t_{\text{clean}}\big)\right\rceil,
+\]
+where $s$ is the streak of dirty uses and $t_{\text{clean}}$ is the resource's
+cleaning time. We cap $s$ before the exponent, otherwise a long streak would
+overflow. Washing is done at the sink, which is a separate mutex so that only one
+cook can use it at a time; cleaning a unit resets its streak and makes it clean
+again. After a dish, a cook flips a coin: sometimes it cleans some of those
+resources at the sink, sometimes it leaves them dirty for the next cook. That is
+the trade-off the project is about: cleaning costs time at the one sink, and not
+cleaning risks the penalty above.
+
+\section{Cooks, waiters, and customers}
+
+\paragraph{Cooks.} A cook has its own queue of dish assignments, guarded by its
+own mutex and condition variable. It looks at the dish at the front, tries to
+take the resources, and if they are not all free it waits on the pool's
+condition variable and tries again when something is released. The wait has a
+short timeout, so even if a wake-up is missed the cook re-checks on its own
+instead of getting stuck. Once it has the resources it sleeps for the dish's
+cooking time, puts the resources back, removes the dish from its queue, maybe
+cleans, and tells the waiters the dish is ready.
+
+\paragraph{Waiters.} A waiter pulls work from two shared queues under one mutex:
+orders waiting to be scheduled, and finished dishes waiting to be served. It
+serves finished dishes first. To schedule an order it hands each dish to the cook
+with the least work queued up, measured as the total cooking time already sitting
+in that cook's queue. It is a plain load-balancing rule, but it still covers the
+four things the specification lists. The dish times are what ``least loaded'' is
+measured in, and the rule weighs each cook's current workload directly. Price and
+patience come in indirectly, through which orders reach the waiters and when. When
+a waiter has nothing to do it entertains a random customer who is still waiting:
+with some probability it changes that customer's patience up or down by a small
+amount. That is done while holding the customer's own lock.
+
+\paragraph{Customers and the score.} A customer picks a random order of one to
+six dishes and a patience level. We set the patience to the total cooking time of
+the order plus a random extra, so it is always strictly larger than the work the
+kitchen has to do. The spec uses ``patience'' two ways: as something that ticks
+down, and as the number in the scoring formula. We keep them apart. A fixed
+\emph{budget}, set once, is the number used in the formulas. A separate countdown,
+which the customer lowers each minute and the waiters can change by entertaining,
+decides when the customer gives up. A customer also leaves once it has waited
+twice its budget, so entertainment can stretch a visit but can never keep the
+simulation running forever. If the order is fully served in time $t_s$, the
+customer adds
+\[
+\left\lceil P\cdot\Big(1 - \tfrac{t_s}{B}\Big)\right\rceil
+\]
+to the score, where $P$ is the total price and $B$ the budget. If it leaves
+first, after receiving $d$ of its dishes, it subtracts
+\[
+\left\lceil P\cdot\log_2\!\Big(1 + \tfrac{B}{1+d}\Big)\right\rceil.
+\]
+The customer does these score updates itself, under the score lock, and its
+patience is only ever changed while its own lock is held.
+
+\section{Keeping the threads honest}
+\label{sec:conc}
+
+There are six kinds of lock: the resource pool, the sink, the score, one per
+customer, one per cook queue, and one for the waiters' two queues. We did not use
+any atomic types; plain variables guarded by these mutexes were enough and are
+easier to reason about. Two things keep it correct.
+
+The first is that no lock is held while a thread sleeps through simulated work.
+Cooking and the customer countdown hold nothing, and cleaning holds only the
+sink, not the pool. So while one cook is busy, every other thread can still make
+progress.
+
+The other is that the locking has no cycle. The pool and the sink are never held
+at the same time: a washing cook holds only the sink, and each small update to
+the pool's counters takes and releases the pool lock on its own. The score lock
+and the per-customer locks are never held while a thread is taking another lock.
+Together with all-or-nothing acquisition, that rules out deadlock, and because
+every shared field is only touched under its lock, there is no data race. We
+checked both with a thread sanitizer and with Valgrind, and neither found
+anything.
+
+Shutdown is a shared flag guarded by a lock, plus short timeouts on every wait,
+so a thread never blocks forever on a signal it might have missed. For the
+on-demand report, \texttt{status.sh} sends \texttt{SIGUSR1}; a small handler sets
+a flag, and the monitor thread notices it and prints the full snapshot. We print
+from a normal thread, not the handler, since a handler can't safely call much.
+
+\section{Reproducibility, errors, and awkward cases}
+
+Each thread has its own random generator (the standard \texttt{rand\_r}), seeded
+from a value the main thread hands out. Because every customer's order and budget
+come only from that customer's own seed, and the seeds are produced in a fixed
+order from \texttt{RANDOM\_SEED}, the orders and budgets come out the same on
+every run. We print them and checked that the lines are identical across runs at
+the same seed. The final score is not identical run to run, and it cannot be: it
+depends on how the operating system happens to schedule the threads. Only the
+random choices are reproducible.
+
+Errors use one set of numeric codes (Table~\ref{tab:err}), written as an
+\texttt{enum} in C and as matching numbers in the Bash scripts. Every file open,
+CSV line, and allocation is checked. The Bash \texttt{bootstrap.sh} validates the
+\texttt{.env} and the two CSV files before it ever starts the program, and it
+accepts \texttt{-\/-env-file=} and \texttt{-\/-name=value} overrides. When the
+program loads the menu it also rejects a dish that needs more of a resource than
+the kitchen physically owns, which would otherwise be an order that can never be
+cooked.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}rll@{}}
+\toprule
+Code & Name & Meaning \\
+\midrule
+0 & \texttt{RST\_OK}                   & success \\
+1 & \texttt{RST\_INVALID\_PARAMETER}   & bad or missing configuration value \\
+2 & \texttt{RST\_FILE\_NOT\_FOUND}     & a required file is missing \\
+3 & \texttt{RST\_MALFORMED\_FILE}      & a CSV header or row is wrong \\
+4 & \texttt{RST\_INVALID\_ORDER}       & order refers to something unknown \\
+5 & \texttt{RST\_RESOURCE\_UNAVAILABLE}& resources not free right now \\
+6 & \texttt{RST\_ALLOC\_FAILURE}       & out of memory \\
+7 & \texttt{RST\_SYSTEM\_ERROR}        & a system call failed \\
+\bottomrule
+\end{tabular}
+\caption{The error codes, shared between the C and the Bash side.}
+\label{tab:err}
+\end{table}
+
+Most of the tricky cases the specification lists fall out of the design instead
+of needing special code. All resources busy with everyone waiting cannot deadlock, because
+of all-or-nothing acquisition. Two cooks after the same resource are sorted out
+by the pool mutex: one takes it, the other waits or does something else. A
+customer whose patience runs out mid-cook is counted correctly through $d$ in the
+leave penalty. The sink is never busy-waited on. A very high \texttt{GAME\_SPEED}
+only shrinks the sleeps, since every simulated minute is divided by it, and
+nothing about correctness depends on real time. Malformed input is refused before
+the simulation starts.
+
+\section{Results}
+
+The code compiles clean under \texttt{-Wall -Wextra}, runs to completion, and
+shuts down tidily, joining every thread and freeing every resource. The random
+draws are reproducible at a fixed seed.
+
+The \texttt{.env} we were given is a hard scenario on purpose: four cooks against
+thirty customers, with the grill and the oven as bottlenecks. The kitchen cannot
+keep up, so most customers leave and the score ends up well below zero. This is
+expected: the leave penalty is meant to dominate when the restaurant is
+understaffed. Give it more room --- say eight cooks and eight customers through
+the overrides --- and it serves seven of the eight with a score near zero. So a
+negative score really just means the kitchen was understaffed for the load it was
+handed.
+
+\end{document}
